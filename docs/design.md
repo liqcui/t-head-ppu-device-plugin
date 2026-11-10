@@ -1,0 +1,137 @@
+# Design notes
+
+## Goal
+
+Expose whole T-Head Zhenwu PPU cards as `alibabacloud.com/ppu` so existing
+AIStack/ACK-style manifests and the official `t-head/ppu-scheduler-action` keep
+working when the ACK device plugin image cannot be used.
+
+## Non-goals (v0.1)
+
+- MIG (M890/M890P does not support hardware MIG).
+- vGPU, TDM, compute/memory slicing.
+- ICN/topology-aware scheduling.
+- CDI.
+- KMD or SAIL SDK installation.
+
+## Discovery
+
+The preferred path is the CSV query used by GPUWorks:
+
+1. `ppu-smi --query-ppu=index,name,architecture,uuid,minor_number,pci.bus_id
+   --format=csv,noheader,nounits` gives the card list.
+2. `/proc/driver/alixpu/ppus/*/information` gives the driver's `Device Minor`
+   for each UUID.
+3. `/sys/bus/pci/devices/<BDF>/numa_node` gives the NUMA ID.
+
+If `--query-ppu` is unsupported, the plugin falls back to
+`ppu-smi -L` + `ppu-smi -q -i <UUID>`, then to the device blocks of a single
+`ppu-smi -q`.
+
+The plugin does not use the enumeration index as the device ID. Enumeration can
+change after a reboot or a `ppu-smi drain -d`; UUID/BDF are stable.
+
+### Device node resolution
+
+`ppu-smi`'s `minor_number` is the character-device minor, while the
+`/dev/alixpu_ppu<N>` suffix is not guaranteed to equal it. Three conventions
+exist in the wild:
+
+- GPUStack names the node after the card ordinal (index) and verifies it with
+  stat(2);
+- GPUWorks observed `Device Minor - 1`;
+- the T-Head docs spell it as the minor number.
+
+The plugin therefore tries, in order:
+
+```text
+index -> driver minor -> driver minor-1 -> ppu-smi minor -> ppu-smi minor-1
+```
+
+For each candidate it `stat(2)`s the node and compares the Rdev minor with
+`Device Minor` from `/proc/driver/alixpu/ppus/*/information`. A candidate that
+does not prove the driver minor is skipped; if `/proc` has no mapping, the
+first existing candidate is used.
+
+This survives VFIO renumbering and different KMD/SDK spellings.
+
+### Health
+
+The CSV query includes best-effort health columns. Severe findings mark the
+card unhealthy:
+
+- volatile uncorrected ECC > 0;
+- `remapped_rows.failure` is yes/failure;
+- XID `ppu_reset`, `os_reboot` or `cold_reboot` is present.
+
+Historical counters (aggregate ECC, retired pages, replaced rows) do not mark a
+card unhealthy. If the SDK rejects the health columns, discovery retries with
+the base columns and health is limited to node existence.
+
+If a card reports a NUMA ID, it is filled into
+`pluginapi.Device.TopologyInfo.Nodes` so kubelet TopologyManager can use it.
+ICN topology is not expressible through the device plugin API and is out of
+scope for v0.1.
+
+If the SDK output format changes, update `pkg/ppu/discover.go` and its fixtures
+in `pkg/ppu/discover_test.go`.
+
+## Allocation
+
+For each requested card:
+
+```text
+/dev/alixpu
+/dev/alixpu_ctl
+/dev/alixpu_ppu<minor>
+```
+
+The plugin stats the nodes again at Allocate time so a card removed or drained
+after ListAndWatch is not mounted into a new container.
+
+`DeviceSpec` entries are used, not CDI. This requires no containerd CDI
+configuration.
+
+## Health and rescan
+
+The plugin runs the discovery every `--rescan-interval` (default 30s). A card
+whose device node disappears or whose CSV health shows a severe finding is
+reported as unhealthy. Kernel drain state is reflected by the device
+disappearing from `ppu-smi`; a discovered card reappears after
+`ppu-smi drain -d`.
+
+v0.1 does not call `ppu-smi drain` or `ppu-smi -r` itself; it only observes and
+reports. GPUStack-style automatic reset/reclaim is out of scope.
+
+## Why not reuse LJ-RuntimeKit
+
+LJ-RuntimeKit requires the closed-source Lingjun Runtime layer:
+
+- `/run/amp/eKitC/xdm/sockets/`
+- `/usr/local/harp/kitC/xpu-container-runtime`
+- containerd `lj-runtime` handler and a RuntimeClass
+- kubelet read-only port 10255
+
+A standalone KMD installation does not provide any of these. The LJ plugin
+would wait forever for xdm. This plugin intentionally depends only on KMD,
+`/dev/alixpu*`, and the host SAIL SDK's `ppu-smi`.
+
+## Why not reuse the ACK image as the long-term solution
+
+The ACK image is an ACK-managed, proprietary component. It is useful as a PoC
+because it bundles the PPU user-space libraries, but:
+
+- it is not documented or supported for self-managed clusters;
+- its bundled `libuki`/`libhgml` must match the host KMD ABI;
+- its DaemonSet/RBAC manifests are not public;
+- topology/slicing may depend on ACK's scheduler and annotations.
+
+This plugin is the transparent, minimal fallback.
+
+## Future work
+
+- MIG for 810/810E/610/610E (not M890/M890P).
+- Optional CDI mode.
+- Node annotations for NUMA/BDF/ICN topology.
+- Topology-aware scheduling integration.
+- Health probing beyond device-node existence.
