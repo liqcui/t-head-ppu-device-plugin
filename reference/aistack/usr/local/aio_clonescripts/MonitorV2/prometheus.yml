@@ -1,0 +1,22 @@
+global: # 全局配置
+  scrape_interval: 30s  # 收集数据的间隔时间，默认为30s
+  scrape_timeout: 10s   # 请求接口获取 metrics 数据的超时时间
+  evaluation_interval: 30s # 评估规则的时间间隔，默认为1m
+
+rule_files:
+  - /usr/local/aio_clonescripts/MonitorV2/rules/*.yml
+
+scrape_configs:
+  - job_name: 'pushgateway'
+    basic_auth:
+      username: "baremetal"
+      password: "AIStack@123"
+#    scheme: https
+#    tls_config:
+#      insecure_skip_verify: true
+#      ca_file: /opt/BMSPrometheus/conf/server.crt
+    honor_labels: true
+    static_configs:
+      - targets: [ '127.0.0.1:9091' ]
+        labels:
+          instance: pushgateway

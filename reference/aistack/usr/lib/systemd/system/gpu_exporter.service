@@ -1,0 +1,19 @@
+[Unit]
+Description=gpu_exporter
+Documentation=https://prometheus.io/docs/introduction/overview
+After=network-online.target remote-fs.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Environment="DCU_EXPORTER_LISTEN=9410"
+Type=simple
+ExecStart=/usr/local/aio_clonescripts/MonitorV2/pg-exporter -a 127.0.0.1:9410 -f /usr/local/aio_clonescripts/MonitorV2/pg-metrics.csv 
+ExecReload=/bin/kill -s HUP $MAINPID
+ExecStop=/bin/kill -s TERM $MAINPID
+Restart=always
+
+StandardOutput=append:/var/log/gpu_exporter/gpu_exporter.log
+StandardError=append:/var/log/gpu_exporter/gpu_exporter.log
+
+[Install]
+WantedBy=multi-user.target
