@@ -1,0 +1,61 @@
+# PPU metrics whitelist (DCGM-exporter field-config format: FIELD, type, help).
+# Loaded by ppu-exporter; override with --metrics-config <file>.
+#
+# Borrowed from AI Stack's pg-metrics.csv (DCGM-compatible names so existing
+# DCGM Grafana dashboards and PromQL templates work with PPU data).
+#
+# Sources are the ppu-smi v1.29 selective CSV columns observed on the ZW-M890P
+# AI Stack host (see pkg/exporter/testdata/ppu-smi-query-sample.csv). Families
+# whose hardware counters are not exposed by ppu-smi (PROF_*, NVLink, PCIe,
+# vGPU license, memory temperature, enc/dec utilization) are kept as comments
+# for future SDK versions.
+#
+# Semantics that differ from NVIDIA DCGM are noted in the help text.
+
+# Memory usage
+DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB). Source: ppu-smi memory.used.
+DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB). Computed: memory.total minus memory.used.
+
+# Utilization
+DCGM_FI_DEV_GPU_UTIL, gauge, PPU utilization (in %). Source: ppu-smi utilization.ppu.
+# DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory utilization (in %). Not exposed by ppu-smi v1.29.
+# DCGM_FI_DEV_ENC_UTIL,      gauge, Encoder utilization (in %). Not exposed by ppu-smi v1.29.
+# DCGM_FI_DEV_DEC_UTIL,      gauge, Decoder utilization (in %). Not exposed by ppu-smi v1.29.
+
+# Temperature
+DCGM_FI_DEV_GPU_TEMP, gauge, PPU temperature (in C). Source: ppu-smi temperature.ppu.
+# DCGM_FI_DEV_MEMORY_TEMP, gauge, Memory temperature (in C). Not exposed by ppu-smi v1.29.
+
+# Power
+DCGM_FI_DEV_POWER_USAGE, gauge, Power draw (in W). Source: ppu-smi power.draw.
+# DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since boot (in mJ). Not exposed by ppu-smi v1.29.
+
+# Clocks
+DCGM_FI_DEV_SM_CLOCK, gauge, SM (compute unit) clock frequency (in MHz). Source: ppu-smi clocks.current.cu.
+DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz). Source: ppu-smi clocks.current.memory.
+
+# Errors and health
+DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Volatile uncorrected (double-bit equivalent) DRAM ECC errors. Source: ppu-smi ecc.errors.uncorrected.volatile.dram.
+DCGM_FI_DEV_ECC_DBE_AGG_TOTAL, counter, Aggregate uncorrected DRAM ECC errors since reset. Source: ppu-smi ecc.errors.uncorrected.aggregate.dram.
+DCGM_FI_DEV_RETIRED_PENDING,    counter, Pages pending retirement. Source: ppu-smi retired_pages.pending.
+DCGM_FI_DEV_ROW_REMAP_FAILURE,  gauge,   Whether row remapping has failed (1 = failure). Source: ppu-smi remapped_rows.failure.
+DCGM_FI_DEV_XID_ERRORS, gauge, Set to 1 when any correctable-error reset counter is non-zero (ppu_reset/os_reboot/cold_reboot). Not a literal XID code; see ppu-smi for details.
+
+# Remapped rows (present in newer SDKs; skipped when the columns are missing)
+DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS,   counter, Remapped rows for correctable errors. Source: ppu-smi remapped_rows.correctable.
+DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, counter, Remapped rows for uncorrectable errors. Source: ppu-smi remapped_rows.uncorrectable.
+
+# Not exposed by ppu-smi v1.29 (kept from pg-metrics.csv for future SDKs)
+# DCGM_FI_PROF_SM_ACTIVE,       gauge, Ratio of cycles an SM has at least one warp assigned.
+# DCGM_FI_PROF_DRAM_ACTIVE,     gauge, Ratio of cycles the device memory interface is active.
+# DCGM_FI_PROF_NVLINK_TX_BYTES, gauge, NVLink transmit rate (bytes/s).
+# DCGM_FI_PROF_NVLINK_RX_BYTES, gauge, NVLink receive rate (bytes/s).
+# DCGM_FI_PROF_PCIE_TX_BYTES,   gauge, PCIe transmit rate (bytes/s).
+# DCGM_FI_PROF_PCIE_RX_BYTES,   gauge, PCIe receive rate (bytes/s).
+# DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL, counter, Total NVLink bandwidth counters.
+# DCGM_FI_DEV_PCIE_TX_THROUGHPUT, counter, PCIe TX bytes (KB).
+# DCGM_FI_DEV_PCIE_RX_THROUGHPUT, counter, PCIe RX bytes (KB).
+# DCGM_FI_DEV_VGPU_LICENSE_STATUS, gauge, vGPU license status (n/a for PPU).
+
+# Static configuration information (label entries; not exported by ppu-exporter)
+# DCGM_FI_DRIVER_VERSION, label, Driver Version

@@ -13,7 +13,6 @@ working when the ACK device plugin image cannot be used.
 - ICN/topology-aware scheduling.
 - CDI.
 - KMD or SAIL SDK installation.
-
 ## Discovery
 
 The preferred path is the CSV query used by GPUWorks:
@@ -73,8 +72,22 @@ If a card reports a NUMA ID, it is filled into
 ICN topology is not expressible through the device plugin API and is out of
 scope for v0.1.
 
+### sysfs cross-validation
+
+Borrowed from AI Stack's `ppu_runtime.py`, which discovers PPUs from sysfs
+alone (vendor `0x1ded`, class prefix `0x0302`). After every discovery the
+plugin cross-checks the ppu-smi list against the PCI database:
+
+- a listed BDF whose sysfs vendor/class disagrees is a warning;
+- a sysfs PPU BDF missing from the list is a warning ("missed by ppu-smi").
+
+Findings never veto discovery — ppu-smi stays the source of truth; sysfs is a
+cheap second opinion that catches stale output and hot-unplugged cards.
+
 If the SDK output format changes, update `pkg/ppu/discover.go` and its fixtures
-in `pkg/ppu/discover_test.go`.
+in `pkg/ppu/discover_test.go`. The real M890P selective-query output (with
+header line and unit suffixes) is kept in `pkg/ppu/testdata/` for regression
+tests.
 
 ## Allocation
 
@@ -91,6 +104,50 @@ after ListAndWatch is not mounted into a new container.
 
 `DeviceSpec` entries are used, not CDI. This requires no containerd CDI
 configuration.
+
+### Env injection
+
+AI Stack's per-vendor adapters inject `PPU_VISIBLE_DEVICES`-style variables so
+in-container runtimes select the right card. This plugin supports the same
+shape with `--allocate-env KEY=VALUE` (repeatable):
+
+- `{INDICES}` → comma-joined enumeration indices of the allocated cards
+  (fallbacks: device-node suffix, then ppu-smi minor);
+- `{UUIDS}` → comma-joined UUIDs of the allocated cards.
+
+Nothing is injected by default: the exact variable names the SAIL SDK honors
+could not be confirmed from the reference (the adapter sources are not
+redistributable), and a wrong guess could break otherwise-working jobs. Verify
+the expected variable against the SDK before enabling.
+
+## PPU metrics exporter
+
+`cmd/ppu-exporter` is an optional standalone component with its own container
+image (`Dockerfile.exporter`, `deploy/ppu-exporter-daemonset.yaml`). It
+borrows AI Stack's exporter design (ANALYSIS.md §1) while replacing the
+proprietary `libhgml.so` link with ppu-smi CSV queries:
+
+- **DCGM-compatible metric names** (`DCGM_FI_DEV_*`) so DCGM Grafana
+  dashboards and the platform PromQL templates work unchanged;
+- **field whitelist CSV** in the exact DCGM-exporter three-column format
+  (`FIELD, type, help`), embedded as `pkg/exporter/ppu-metrics.csv` and
+  overridable with `--metrics-config`; unknown `DCGM_FI_*` aliases fail at
+  startup (typo protection), non-DCGM names export raw ppu-smi columns;
+- **one ppu-smi call per scrape** (plus the identity list for device-node
+  labels); when the health columns are rejected the query retries with the
+  base fields, mirroring the plugin's discovery;
+- **pg-exporter label set**: `gpu`, `UUID`, `device` (`ppu<N>` from the same
+  stat(2) node resolution), `modelName`, `hostname`;
+- **pod mapping** (`--kubernetes`) through the kubelet pod-resources API adds
+  `namespace`/`pod`/`container` labels — the capability AI Stack only gets in
+  the ACK product; a 5s TTL cache backs off to the last-good mapping when
+  kubelet is unreachable, so scrapes never hang;
+- `ppu_exporter_up` reports scrape success.
+
+Families without a ppu-smi v1.29 source (PROF_*, NVLink, PCIe throughput,
+vGPU license, memory temperature, enc/dec utilization) stay commented out in
+the default whitelist for future SDKs. TLS/basic-auth (their `config.yml`) is
+future work.
 
 ## Health and rescan
 
@@ -135,3 +192,12 @@ This plugin is the transparent, minimal fallback.
 - Node annotations for NUMA/BDF/ICN topology.
 - Topology-aware scheduling integration.
 - Health probing beyond device-node existence.
+- VFIO pass-through mode with AI Stack's IOMMU-group integrity invariants
+  (`assert_complete_iommu_groups`,
+  `assert_partitions_do_not_split_iommu_groups`) and its transaction
+  semantics (snapshot → stop services → mutate → verify → publish, fail
+  closed on crash) plus occupancy checks via `fuser` before any mutation.
+- Exporter TLS/basic-auth (AI Stack's `config.yml` model) and an
+  aggregation-layer PromQL template file (`mapping_file.json`-style) so
+  platforms never touch raw metric names.
+- ICN partition reporting once `ppudbg` semantics are documented.

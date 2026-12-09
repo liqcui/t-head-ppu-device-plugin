@@ -1,8 +1,9 @@
 # T-Head PPU Device Plugin
 
 A minimal Kubernetes Device Plugin for T-Head Zhenwu PPU cards, used as the
-fallback for CubeStack clusters when the ACK `ppu-device-plugin` image cannot be
-used.
+fallback for CubeStack clusters when the ACK `ppu-device-plugin` image cannot
+be used. The repository also ships a **PPU metrics exporter**
+(`ppu-exporter`) with DCGM-compatible metric names.
 
 > Status: **v0.1 PoC / fallback**, not an official T-Head or Alibaba Cloud
 > component. It only exposes whole cards (no MIG, no topology, no slicing).
@@ -57,8 +58,43 @@ reads best-effort health columns (volatile uncorrected ECC, remapped-row
 failure, XID reset/reboot/power-cycle); a severe finding marks the card
 unhealthy so kubelet stops allocating it. If the SDK does not support those
 columns, the plugin falls back to the base query and node-existence health.
-`/dev/alixpu_sep` is intentionally **not** injected: the official docs list it
-but do not define its semantics.
+Discovery is additionally cross-checked against the sysfs PCI database
+(vendor `0x1ded` + class `0x0302`, the AI Stack discovery path); mismatches
+are warnings only. `/dev/alixpu_sep` is intentionally **not** injected: the
+official docs list it but do not define its semantics.
+
+### Optional env injection (`--allocate-env`)
+
+`Allocate` can inject environment variables into every allocated container,
+the way AI Stack's per-vendor adapters do:
+
+```yaml
+args:
+  - --allocate-env=PPU_VISIBLE_DEVICES={INDICES}
+  - --allocate-env=PPU_DEVICE_UUIDS={UUIDS}
+```
+
+`{INDICES}` expands to the comma-joined enumeration indices of the allocated
+cards (falling back to the device-node suffix, then the minor) and `{UUIDS}`
+to their UUIDs. The flag is repeatable; when unset nothing is injected.
+
+## PPU metrics exporter
+
+`ppu-exporter` (`cmd/ppu-exporter`) is an optional companion DaemonSet that
+exports DCGM-compatible metrics (`DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_GPU_UTIL`,
+...) scraped from `ppu-smi` once per Prometheus scrape, so existing DCGM
+Grafana dashboards work with PPU data. Metric families are configured by a
+DCGM-exporter-style whitelist CSV (`pkg/exporter/ppu-metrics.csv`, embedded by
+default, overridable with `--metrics-config`) — the same model AI Stack's
+`pg-metrics.csv` uses.
+
+- Labels mirror pg-exporter: `gpu`, `UUID`, `device`, `modelName`,
+  `hostname`, plus `namespace`/`pod`/`container` when `--kubernetes` is set
+  (pod mapping through the kubelet pod-resources API; degrades gracefully
+  when kubelet is unreachable).
+- `ppu_exporter_up` reports scrape success; failed scrapes never hang.
+- Deploy with `kubectl apply -f deploy/ppu-exporter-daemonset.yaml` and
+  build/push with `make build-exporter docker-exporter push-exporter`.
 
 ## Scheduling
 
@@ -230,11 +266,14 @@ Vendor the manifests from `deploy/` into
 ## Repository layout
 
 ```text
-cmd/ppu-device-plugin/   # main
+cmd/ppu-device-plugin/   # device plugin main
+cmd/ppu-exporter/        # metrics exporter main
 pkg/ppu/                 # ppu-smi discovery and parsing
 pkg/deviceplugin/        # device plugin gRPC server
-deploy/                  # DaemonSet and smoke pod
+pkg/exporter/            # metrics exporter (DCGM-compatible whitelist model)
+deploy/                  # DaemonSets (plugin + exporter) and smoke pod
 docs/design.md           # design notes
+docs/aistack-analysis.md # notes distilled from the AI Stack reference node
 ```
 
 ## License
