@@ -9,20 +9,26 @@ containerd/nerdctl ("runD"), so there is **no kubelet device-plugin on this host
 The device-plugin-equivalent functionality is split across `aioController` +
 `ppu_runtime.py` + VFIO/runD; the kubelet-style DP API is only in the ACK product.
 
-Files copied locally (same tree as on the host, under `reference/aistack/`):
+> Note (2026-12-09): the raw file tree copied from the host under
+> `reference/aistack/` has been deleted after the actionable items were ported
+> into this repository (discovery cross-validation, CSV parsing fixtures in
+> `pkg/ppu/testdata`, and the exporter design in `pkg/exporter`). Binary/reD
+> artifacts could not be redistributed (proprietary `libhgml` link) and remain
+> re-fetchable from the source node. This document is the surviving analysis.
+
+What the host tree contained:
 
 ```
-usr/bin/aioController/scripts/ppu_runtime.py      # 2468 lines, the core "device manager"
-usr/bin/aioController/scripts/gid_wrapper.sh      # RoCE v2 GID resolution wrapper (NCCL)
-usr/bin/aioController/scripts/mapping_file*.json  # PromQL templates per vendor (pg/klx/ascend/dcu)
-usr/bin/aioController/scripts/configure_rund_icn.py  # deprecated wrapper -> ppu_runtime.py
-usr/lib/systemd/system/gpu_exporter.service       # exporter systemd unit
-usr/local/aio_clonescripts/MonitorV2/pg-metrics.csv         # DCGM-compatible field whitelist
-usr/local/aio_clonescripts/MonitorV2/run.sh                 # monitor stack bootstrap
-usr/local/aio_clonescripts/MonitorV2/{config.yml,prometheus.yml,rules/}
-usr/local/aio_clonescripts/MonitorV2/rund/.../{start.sh,package.toml,rootfs/pg-metrics.csv}
-exporter/pg-exporter-live-snapshot.prom           # live /metrics snapshot (port 9410)
-exporter/ppu-smi-query-sample.csv                 # ppu-smi selective CSV query output
+ppu_runtime.py      # 2468 lines, the core "device manager" (aioController scripts)
+gid_wrapper.sh      # RoCE v2 GID resolution wrapper (NCCL)
+mapping_file*.json  # PromQL templates per vendor (pg/klx/ascend/dcu)
+configure_rund_icn.py  # deprecated wrapper -> ppu_runtime.py
+gpu_exporter.service       # exporter systemd unit
+pg-metrics.csv         # DCGM-compatible field whitelist (MonitorV2)
+run.sh                 # monitor stack bootstrap
+config.yml / prometheus.yml / rules/
+pg-exporter-live-snapshot.prom           # live /metrics snapshot (port 9410)
+ppu-smi-query-sample.csv                 # ppu-smi selective CSV query output
 ```
 
 ## 1. PPU exporter (pg-exporter) — what is worth borrowing
@@ -60,22 +66,20 @@ paths) + `libdcgm.so.3.0.25` + `libnvidia-ml.so.1` stub. It is deployed two ways
   `%gputarget%`/`%upjob%` placeholders and `avg_over_time(...[53s:])` windows —
   the platform never touches raw metric names.
 
-### Borrow for our ppu-exporter
+### Borrowed into this repository
 
 1. Adopt the DCGM-exporter **CSV field-config model** so users can add/remove
-   metrics without recompiling; ship `ppu-metrics.csv` default.
-2. Keep **DCGM-compatible metric names** for the common families (GPU_UTIL,
-   FB_USED/FREE, POWER_USAGE, GPU_TEMP, SM/MEM_CLOCK, XID_ERRORS, PROF_* where
-   the HW supports it) so existing Grafana dashboards (DCGM dashboards) work
-   with PPU data; add `modelName`/`device` labels like theirs.
-3. Exporter should read **HGML via cgo or shell out to `ppu-smi --query-ppu=...
-   --format=csv`** in one call per scrape (their libhgml is the C source of
-   truth; our plugin already uses the same CSV interface).
-4. Bundle libc+libs (their `rund/.../start.sh` loader trick) if we ship a
-   container image that must run on heterogeneous host OSes.
-5. Health/reliability families worth adding: `*_REMAPPED_ROWS`,
-   `ROW_REMAP_FAILURE`, `XID_ERRORS`, `ECC_*_VOL_TOTAL`, `NVLINK_BANDWIDTH_TOTAL`,
-   `VGPU_LICENSE_STATUS` (n/a for us), throttle reasons.
+   metrics without recompiling; ship `ppu-metrics.csv` default. → `pkg/exporter`
+2. Keep **DCGM-compatible metric names** for the common families so existing
+   Grafana dashboards (DCGM dashboards) work with PPU data; add
+   `modelName`/`device` labels like theirs. → `pkg/exporter`
+3. One ppu-smi CSV call per scrape (their libhgml is the C source of truth;
+   our code uses the same CSV interface). Plus a per-pod mapping collector
+   (ListAndWatch → pod<->device) via the kubelet pod-resources API — the
+   capability AI Stack only gets in the ACK product. → `--kubernetes`
+
+Not applicable here: bundling libc+libs (our binary is CGO_ENABLED=0 static);
+TLS/basic-auth (`config.yml`) is future work.
 
 ## 2. ppu_runtime.py — the "device plugin + more" on bare runD nodes
 
@@ -86,12 +90,12 @@ icn plan|apply|reset --partitions 'BDF,BDF|BDF,BDF'`.
 Design points worth borrowing:
 
 - **Discovery by sysfs**, not ppu-smi: vendor `0x1ded` + class prefix `0x0302`
-  from `/sys/bus/pci/devices/*/`{vendor,class} → BDF list. (Our plugin discovers
-  via ppu-smi/procfs; sysfs vendor/class check is a cheap extra validation.)
+  from `/sys/bus/pci/devices/*/`{vendor,class} → BDF list. → cross-validation
+  borrowed into `pkg/ppu/discover.go` (warn on mismatch, do not veto).
 - **IOMMU-group integrity invariants** before any driver migration:
   `assert_complete_iommu_groups` (must take all PPUs in a group),
   `assert_partitions_do_not_split_iommu_groups` (a group must not straddle
-  host/VFIO roles). Directly relevant if we ever support VFIO pass-through.
+  host/VFIO roles). Relevant only for VFIO pass-through — future work.
 - **Transaction semantics**: snapshot drivers + services + state files → stop
   `aioController`+`gpu_exporter` → mutate → verify → publish state file →
   restore services; any failure rolls back drivers/masks/state; on crash the
@@ -138,6 +142,10 @@ same shape as our `pkg/ppu` discovery module; the takeaway is keeping vendor
 logic in one adapter package with a small interface (discover / allocate /
 health / metrics hints), not spread over the DP server.
 
+Borrowed into this repository: `--allocate-env KEY=VALUE` (repeatable) with
+`{INDICES}`/`{UUIDS}` placeholders, default off — the adapter-injection shape
+without guessing adapter-specific values.
+
 ## 5. Monitoring stack wiring
 
 - `run.sh` bootstraps node_exporter (127.0.0.1:19101, basic-auth config.yml),
@@ -149,16 +157,18 @@ health / metrics hints), not spread over the DP server.
 - systemd unit is trivial (`DCU_EXPORTER_LISTEN=9410` env, Restart=always,
   logs appended under /var/log/gpu_exporter/).
 
+Not borrowed: the monitor bootstrap is platform plumbing, not plugin scope.
+
 ## 6. Not applicable / traps
 
 - pg-exporter links a proprietary `libhgml.so` (not redistributable); we cannot
   reuse the binary — only the interface/metric design.
 - Their exporter labels lack a per-pod mapping (no k8s pod labels on this node
   because it is not k8s; ACK's ppu-device-plugin adds pod/pod-namespace labels
-  via the DP API+collector). If we build the exporter for k8s, add the
-  DCGM-exporter "pod mapping" collector (ListAndWatch → pod<->device) that
-  AI Stack only gets in the ACK product.
+  via the DP API+collector). → covered by our `--kubernetes` pod-mapping.
 - `ppu-smi` v1.29 supports selective CSV queries incl. health fields
   (`ecc.errors.*`, `remapped_rows.*`, `xid.correctable.*`, throttle reasons,
   fabric state, addressing_mode HMM/ATS) — same list we already use in
-  pkg/ppu/discover.go; the CSV sample is saved for regression tests.
+  pkg/ppu/discover.go; the CSV sample is saved for regression tests. →
+  `pkg/ppu/testdata/ppu-smi-query-sample.csv`, and the live snapshot copy at
+  `pkg/exporter/testdata/pg-exporter-live-snapshot.prom`.

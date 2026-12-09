@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ func main() {
 		sysRoot          = flag.String("sys-root", "/sys", "host sys root directory")
 		ldLibraryPath    = flag.String("ld-library-path", "", "LD_LIBRARY_PATH used when invoking ppu-smi")
 		rescanInterval   = flag.Duration("rescan-interval", 30*time.Second, "device rescan interval")
+		allocateEnv      = flag.String("allocate-env", "", "env injected into allocated containers KEY=VALUE (repeatable, {INDICES}/{UUIDS} placeholders; comma-separated)")
 		nodeName         = flag.String("node-name", os.Getenv("NODE_NAME"), "node name (used for logging)")
 	)
 	klog.InitFlags(nil)
@@ -37,6 +39,10 @@ func main() {
 	}
 	if *devicePluginPath == "" {
 		klog.Fatal("--device-plugin-path must not be empty")
+	}
+	envSpecs, err := deviceplugin.ParseEnvSpecs(splitAllocateEnv(*allocateEnv))
+	if err != nil {
+		klog.Fatalf("invalid --allocate-env: %v", err)
 	}
 
 	discoverer := &ppu.Discoverer{
@@ -54,6 +60,7 @@ func main() {
 		Discoverer:       discoverer,
 		RescanInterval:   *rescanInterval,
 		NodeName:         *nodeName,
+		EnvSpecs:         envSpecs,
 	})
 
 	if err := srv.Start(); err != nil {
@@ -68,4 +75,19 @@ func main() {
 	if err := srv.Stop(); err != nil {
 		klog.Errorf("stop failed: %v", err)
 	}
+}
+
+// splitAllocateEnv splits a comma-separated --allocate-env value while
+// ignoring commas inside the KEY=VALUE pairs' surrounding whitespace.
+func splitAllocateEnv(v string) []string {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if strings.TrimSpace(part) != "" {
+			out = append(out, strings.TrimSpace(part))
+		}
+	}
+	return out
 }

@@ -143,6 +143,9 @@ func (d *Discoverer) finishDevices(devices []Device, devRoot, procRoot, sysRoot 
 			device.NUMA = numaForBDF(sysRoot, device.BDF)
 		}
 	}
+	// Cheap second opinion from the PCI database (AI Stack's discovery
+	// path). Findings are warnings only.
+	WarnCrossValidate(sysRoot, devices)
 	sort.Slice(devices, func(i, j int) bool {
 		if devices[i].NodeMinor != devices[j].NodeMinor {
 			return devices[i].NodeMinor < devices[j].NodeMinor
@@ -358,8 +361,11 @@ func NormalizeBDF(value string) string {
 	return fmt.Sprintf("%04x:%02x:%s", domain, bus, parts[2])
 }
 
-// ParsePpuSmiCSV parses ppu-smi --query-ppu=index,name,architecture,uuid,
-// minor_number,pci.bus_id --format=csv,noheader,nounits.
+// ParsePpuSmiCSV parses ppu-smi --query-ppu=... --format=csv,noheader,nounits
+// output. When ppu-smi emits a header line anyway (observed on the M890P
+// AI Stack host, where selective queries also omit columns such as
+// minor_number), rows are mapped by column name; otherwise the legacy
+// positional layout applies.
 func ParsePpuSmiCSV(out string) ([]Device, error) {
 	reader := csv.NewReader(strings.NewReader(out))
 	reader.TrimLeadingSpace = true
@@ -368,7 +374,146 @@ func ParsePpuSmiCSV(out string) ([]Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(rows) > 0 && csvHeaderColumns(rows[0]) != nil {
+		return parsePpuSmiCSVHeader(rows)
+	}
+	return parsePpuSmiCSVPositional(rows)
+}
 
+// csvHeaderColumns returns the normalized column names when the row is a
+// ppu-smi header (e.g. "name, uuid, index, pci.bus_id, memory.total [MiB]"),
+// else nil. Units like " [MiB]" are stripped; names are lowercased.
+func csvHeaderColumns(row []string) []string {
+	cols := make([]string, len(row))
+	matched := false
+	for i, cell := range row {
+		name := strings.ToLower(strings.TrimSpace(cell))
+		if idx := strings.IndexByte(name, '['); idx > 0 {
+			name = strings.TrimSpace(name[:idx])
+		}
+		cols[i] = name
+		if csvColumnIndex(name) >= 0 || ppuCSVHealthName(name) {
+			matched = true
+		}
+	}
+	if !matched {
+		return nil
+	}
+	return cols
+}
+
+// csvColumnIndex returns the legacy positional index of a known column name,
+// or -1 when unknown.
+func csvColumnIndex(name string) int {
+	switch name {
+	case "index":
+		return 0
+	case "name":
+		return 1
+	case "architecture":
+		return 2
+	case "uuid":
+		return 3
+	case "minor_number":
+		return 4
+	case "pci.bus_id":
+		return 5
+	}
+	return -1
+}
+
+// ppuCSVHealthName reports whether a header name is one of the best-effort
+// health columns.
+func ppuCSVHealthName(name string) bool {
+	switch name {
+	case "ecc.errors.uncorrected.volatile.dram",
+		"ecc.errors.uncorrected.aggregate.dram",
+		"retired_pages.pending",
+		"remapped_rows.failure",
+		"xid.correctable.ppu_reset",
+		"xid.correctable.os_reboot",
+		"xid.correctable.cold_reboot":
+		return true
+	}
+	return false
+}
+
+// parsePpuSmiCSVHeader maps rows by column name. Unknown columns (units,
+// vendor extras) are ignored, and absent columns keep their zero values
+// (Minor -1 so node resolution does not trust a phantom 0).
+func parsePpuSmiCSVHeader(rows [][]string) ([]Device, error) {
+	columns := csvHeaderColumns(rows[0])
+	devices := make([]Device, 0, len(rows)-1)
+	for _, fields := range rows[1:] {
+		device := Device{Minor: -1, NUMA: -1}
+		health := make(map[string]string)
+		for i, name := range columns {
+			if i >= len(fields) {
+				break
+			}
+			value := strings.TrimSpace(fields[i])
+			switch {
+			case csvColumnIndex(name) == 0 && name == "index":
+				if v, err := strconv.Atoi(value); err == nil {
+					device.Index = v
+				}
+			case name == "name":
+				device.Name = value
+			case name == "architecture":
+				device.Arch = value
+			case name == "uuid":
+				device.UUID = value
+				device.ID = value
+			case name == "minor_number":
+				if v, err := strconv.Atoi(value); err == nil {
+					device.Minor = v
+				}
+			case name == "pci.bus_id":
+				device.BDF = NormalizeBDF(value)
+			case ppuCSVHealthName(name):
+				health[name] = value
+			}
+		}
+		if device.UUID == "" && device.BDF == "" {
+			continue
+		}
+		if device.ID == "" {
+			device.ID = device.BDF
+		}
+		if device.UUID == "" {
+			device.UUID = device.ID
+		}
+		device.HealthIssue = parsePPUHealthIssueColumns(health)
+		devices = append(devices, device)
+	}
+	if len(devices) == 0 {
+		return nil, fmt.Errorf("no PPU devices in ppu-smi --query-ppu output")
+	}
+	return devices, nil
+}
+
+// parsePPUHealthIssueColumns applies the same severe-health rules as the
+// positional parser, driven by named columns.
+func parsePPUHealthIssueColumns(health map[string]string) string {
+	if ppuCount(health["ecc.errors.uncorrected.volatile.dram"]) > 0 {
+		return "uncorrected ECC (volatile)=" + health["ecc.errors.uncorrected.volatile.dram"]
+	}
+	if ppuTrue(health["remapped_rows.failure"]) {
+		return "remapped_rows.failure=" + health["remapped_rows.failure"]
+	}
+	for _, name := range []string{
+		"xid.correctable.ppu_reset",
+		"xid.correctable.os_reboot",
+		"xid.correctable.cold_reboot",
+	} {
+		if ppuSignalPresent(health[name]) {
+			return name + "=" + health[name]
+		}
+	}
+	return ""
+}
+
+func parsePpuSmiCSVPositional(rows [][]string) ([]Device, error) {
 	devices := make([]Device, 0, len(rows))
 	for _, fields := range rows {
 		if len(fields) < 6 {

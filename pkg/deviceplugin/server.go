@@ -27,6 +27,9 @@ type Config struct {
 	Discoverer       *ppu.Discoverer
 	RescanInterval   time.Duration
 	NodeName         string
+	// EnvSpecs are optional --allocate-env templates injected into every
+	// allocated container (parsed by ParseEnvSpecs; empty disables).
+	EnvSpecs []EnvSpec
 }
 
 // Server implements the kubelet device plugin gRPC service.
@@ -44,6 +47,9 @@ type Server struct {
 	grpcServer *grpc.Server
 	stopCh     chan struct{}
 	stopOnce   sync.Once
+
+	// statFunc is indirected for tests; production uses os.Stat.
+	statFunc func(string) (os.FileInfo, error)
 }
 
 // NewServer creates a device plugin server.
@@ -56,6 +62,7 @@ func NewServer(cfg Config) *Server {
 		socketPath:    filepath.Join(cfg.DevicePluginPath, cfg.PluginName+".sock"),
 		kubeletSocket: filepath.Join(cfg.DevicePluginPath, "kubelet.sock"),
 		stopCh:        make(chan struct{}),
+		statFunc:      os.Stat,
 	}
 }
 
@@ -243,6 +250,7 @@ func (s *Server) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 			})
 		}
 
+		allocated := make([]ppu.Device, 0, len(containerReq.DevicesIds))
 		for _, id := range containerReq.DevicesIds {
 			device, ok := byID[id]
 			if !ok {
@@ -251,7 +259,7 @@ func (s *Server) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 			if !device.Healthy {
 				return nil, fmt.Errorf("PPU device %s is unhealthy", id)
 			}
-			if _, err := os.Stat(device.DevPath); err != nil {
+			if _, err := s.statFunc(device.DevPath); err != nil {
 				return nil, fmt.Errorf("PPU device node %s is unavailable: %w", device.DevPath, err)
 			}
 
@@ -259,13 +267,17 @@ func (s *Server) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 			// the PPU user-space API. Add them once per container.
 			for _, name := range []string{"alixpu", "alixpu_ctl"} {
 				hostPath := filepath.Join(devRoot, name)
-				if _, err := os.Stat(hostPath); err != nil {
+				if _, err := s.statFunc(hostPath); err != nil {
 					return nil, fmt.Errorf("required PPU device node %s is unavailable: %w", hostPath, err)
 				}
 				addSpec(hostPath, "/dev/"+name)
 			}
 			addSpec(device.DevPath, "/dev/"+filepath.Base(device.DevPath))
+			allocated = append(allocated, device)
 		}
+
+		// Optional --allocate-env injection (default: none).
+		containerResp.Envs = expandEnvSpecs(s.cfg.EnvSpecs, sortDevicesForEnv(allocated))
 
 		resp.ContainerResponses = append(resp.ContainerResponses, containerResp)
 	}
